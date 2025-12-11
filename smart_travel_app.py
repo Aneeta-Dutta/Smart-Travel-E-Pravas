@@ -1,15 +1,29 @@
 # smart_travel_app.py
-# SmartTravel - City
-
 import streamlit as st
 import pandas as pd
 import numpy as np
 import datetime
 import math
 import pydeck as pdk
+import folium
+import uuid
+import time
+from streamlit_folium import st_folium
 from gtts import gTTS
 import base64
 from heapq import heappush, heappop
+from geopy.distance import geodesic
+from shapely.geometry import LineString, Point
+
+# --- IMPORT FROM YOUR NEW MODULE ---
+from safety_module import (
+    DANGER_ZONES, POLICE_STATIONS, STREET_LIGHTS,
+    compute_safety_score, point_in_danger_zones, color_for_score
+)
+from theme_manager import set_dynamic_background
+
+# ------------ BASIC CONFIG (Must remain at top) ------------
+st.set_page_config(layout="wide", page_title="SmartTravel - City")
 
 # ------------ BASIC CONFIG ------------
 st.set_page_config(
@@ -18,12 +32,27 @@ st.set_page_config(
     layout="wide"
 )
 
+# --- NEW: APPLY DYNAMIC BACKGROUND ---
+bg_css, current_season = set_dynamic_background()
+st.markdown(bg_css, unsafe_allow_html=True)
+# -------------------------------------
+
+# Header
+st.markdown(
+    f"""
+    <h1 style='margin-bottom:2px;'>SmartTravel - City</h1>
+    <h4 style='margin-top:0px;'>PM SHRI Kendriya Vidyalaya AFS Bagdogra</h4>
+    <p style='font-size: 0.9em; color: #444;'>Current Season Theme: <b>{current_season}</b></p>
+    """,
+    unsafe_allow_html=True
+)
+st.markdown("---")
+
 # Header
 st.markdown(
     """
     <h1 style='margin-bottom:2px;'>SmartTravel - City</h1>
     <h4 style='margin-top:0px;'>PM SHRI Kendriya Vidyalaya AFS Bagdogra</h4>
-    <p><b>Team Innovators</b>: Aarush Lama, Abhishek Panda, Piyush Kumar, Arshiya</p>
     """,
     unsafe_allow_html=True
 )
@@ -161,7 +190,6 @@ def search_places(query):
             matches.append(p)
     return matches
 
-
 def get_coords(place):
     if place in CITY_COORDS:
         return CITY_COORDS[place]
@@ -180,8 +208,7 @@ def add_unsafe_zone(name, lat, lon, radius_m, reason):
 def add_comment(place_name, lat, lon, reason, user="anonymous"):
     entry = {"place": place_name, "lat": float(lat), "lon": float(lon), "reason": reason, "user": user, "ts": datetime.datetime.now().isoformat()}
     st.session_state["comments"].append(entry)
-
-
+    
 def simple_k_routes(graph, start, end, K=3):
     """Generate up to K different routes by re-running dijkstra and penalizing edges used in previous routes."""
     results = []
@@ -206,7 +233,6 @@ def simple_k_routes(graph, start, end, K=3):
         # small penalty increment to increase variety next iteration
     return results
 
-
 def traffic_to_rgb(t):
     """Map 0..1 traffic to [r,g,b] (green->yellow->red)."""
     t = max(0.0, min(1.0, t))
@@ -220,16 +246,38 @@ def traffic_to_rgb(t):
         b = 0
     return [r, g, b]
 
+# ==========================================
+#        NEW SAFETY LOGIC HELPERS
+# ==========================================
+def interpolate_route(start, end, steps=20):
+    (s_lat, s_lon), (e_lat, e_lon) = start, end
+    return [
+        (s_lat + (e_lat - s_lat) * i / steps, s_lon + (e_lon - s_lon) * i / steps)
+        for i in range(steps + 1)
+    ]
+
+def per_segment_scores(route_coords, window=3):
+    seg_scores = []
+    n = len(route_coords)
+    for i in range(n - 1):
+        window_coords = route_coords[max(0, i - window): min(n, i + window + 1)]
+        score = compute_safety_score(window_coords)
+        seg_scores.append(score)
+    return seg_scores
+
+# ==========================================
+#               MAIN UI
+# ==========================================
+
 # Sidebar
 mode = st.sidebar.radio(
     "Navigate",
-    ["Smart Navigation", "Live Map View", "Official Dashboard", "What’s Next?"]
+    ["Smart Navigation", "Live Map View", "Female Safety Mode", "Official Dashboard"]
 )
 
-# ========== Smart Navigation ==========
 if mode == "Smart Navigation":
     st.subheader("Route Finder")
-
+    # ... [Your existing Smart Navigation Code] ...
     graph = build_graph()
     all_places = list(CITY_LOCATIONS) + list(st.session_state["custom_places"].keys())
 
@@ -242,7 +290,6 @@ if mode == "Smart Navigation":
     traffic = current_traffic_level_numeric()
     traffic_text = "High" if traffic >= 0.8 else ("Medium" if traffic >= 0.4 else "Low")
     st.info(f"Traffic Level (approx): {traffic_text}")
-
     if st.button("Find Route"):
         routes = simple_k_routes(graph, start, end, K=3)
         if not routes:
@@ -255,6 +302,7 @@ if mode == "Smart Navigation":
             best_path = routes[0][0]
             voice_script = f"Follow this route: {' then go to '.join(best_path)}"
             speak_text(voice_script)
+    
 
 # ========== Live Map ==========
 elif mode == "Live Map View":
@@ -285,7 +333,7 @@ elif mode == "Live Map View":
             else:
                 st.error("Provide name, latitude and longitude to add.")
 
-    # All available places for selection (base + custom)
+# All available places for selection (base + custom)
     all_places = list(CITY_LOCATIONS) + list(st.session_state["custom_places"].keys())
 
     # Select origin/destination (also allow selecting from search matches if present)
@@ -295,7 +343,7 @@ elif mode == "Live Map View":
     with col_b:
         destination = st.selectbox("Select destination", all_places, index=min(1, len(all_places)-1))
 
-    # Unsafe zone reporting form
+# Unsafe zone reporting form
     st.markdown("#### Report / Mark Unsafe Zone")
     ucol1, ucol2, ucol3 = st.columns(3)
     with ucol1:
@@ -328,7 +376,7 @@ elif mode == "Live Map View":
             else:
                 st.error("Please provide coordinates for custom unsafe zone.")
 
-    # Build graph and compute routes
+# Build graph and compute routes
     graph = build_graph()
     routes = []
     if origin and destination and origin != destination:
@@ -346,8 +394,8 @@ elif mode == "Live Map View":
             for p in all_places if (CITY_COORDS.get(p) or st.session_state["custom_places"].get(p))
         ]
     )
-
-    # Unsafe zones layer
+    
+# Unsafe zones layer
     uf = []
     for z in st.session_state["unsafe_zones"]:
         uf.append({"lat": z["lat"], "lon": z["lon"], "name": z["name"], "radius": z.get("radius_m", 150), "reason": z.get("reason", "")})
@@ -379,7 +427,7 @@ elif mode == "Live Map View":
             "nodes": " → ".join(path)
         })
 
-    # Build pydeck layers
+# Build pydeck layers
     marker_layer = pdk.Layer(
         "ScatterplotLayer",
         data=df_points,
@@ -399,8 +447,8 @@ elif mode == "Live Map View":
         pickable=True,
         get_fill_color=[200, 30, 30],
     )
-
-    # Draw circles for unsafe zones using IconLayer isn't necessary; instead we add another layer for polygons or use Scatterplot radius
+    
+# Draw circles for unsafe zones using IconLayer isn't necessary; instead we add another layer for polygons or use Scatterplot radius
     # Lines
     line_layer = None
     if line_data:
@@ -415,7 +463,7 @@ elif mode == "Live Map View":
             auto_highlight=True
         )
 
-    # Center view between origin & destination (fallback to City Center)
+# Center view between origin & destination (fallback to City Center)
     if origin in all_places and destination in all_places:
         ocoords = get_coords(origin)
         dcoords = get_coords(destination)
@@ -436,7 +484,7 @@ elif mode == "Live Map View":
         initial_view_state=pdk.ViewState(latitude=center_lat, longitude=center_lon, zoom=12, pitch=45),
         tooltip={"text": "{name}\nReason: {reason}"}  # applies where fields exist
     )
-
+    
     st.pydeck_chart(deck, use_container_width=True)
 
     # Show route summaries below map
@@ -444,7 +492,7 @@ elif mode == "Live Map View":
         st.markdown("### Route Summaries")
         for idx, (path, dist) in enumerate(routes):
             km = dist if dist is not None else 0
-            st.markdown(f"**Route {idx+1}** — cost: {km:.1f}  |  Path: {' → '.join(path)}")
+            st.markdown(f"Route {idx+1} — cost: {km:.1f}  |  Path: {' → '.join(path)}")
     else:
         st.info("No routes to show. Choose different origin/destination or add more roads.")
 
@@ -452,22 +500,53 @@ elif mode == "Live Map View":
     st.markdown("---")
     st.markdown("### Reported Unsafe Zones")
     for z in st.session_state["unsafe_zones"]:
-        st.write(f"• **{z['name']}** — {z['reason']} (lat: {z['lat']:.6f}, lon: {z['lon']:.6f}, radius {z.get('radius_m',150)} m)")
+        st.write(f"• {z['name']} — {z['reason']} (lat: {z['lat']:.6f}, lon: {z['lon']:.6f}, radius {z.get('radius_m',150)} m)")
 
     st.markdown("### User comments about unsafe zones")
     if st.session_state["comments"]:
         for c in st.session_state["comments"][::-1]:
-            st.write(f"• [{c['ts'][:19]}] **{c['place']}** by {c['user']}: {c['reason']}")
+            st.write(f"• [{c['ts'][:19]}] {c['place']} by {c['user']}: {c['reason']}")
     else:
         st.write("No comments yet. Be the first to report a concern!")
 
-# ========== Dashboard ==========
+    # ========== Dashboard ==========
 elif mode == "Official Dashboard":
     st.subheader("City Operations Dashboard")
     st.write("Future live analytics for Smart City administration.")
     st.write("Unsafe zones count:", len(st.session_state["unsafe_zones"]))
     st.write("User reports:", len(st.session_state["comments"]))
+        
+# ==========================================
+#      INTEGRATED FEMALE SAFETY MODE
+# ==========================================
+elif mode == "Female Safety Mode":
+    st.subheader("Female Safety — Route Evaluation & Live Tracking")
 
+    left, right = st.columns([2, 1])
+
+    with left:
+        st.markdown("#### Plan Safer Route")
+        c1, c2 = st.columns(2)
+        with c1:
+            start_lat = st.number_input("Start Lat", value=26.7185, format="%.6f")
+            start_lon = st.number_input("Start Lon", value=88.4160, format="%.6f")
+        with c2:
+            end_lat = st.number_input("End Lat", value=26.7275, format="%.6f")
+            end_lon = st.number_input("End Lon", value=88.4220, format="%.6f")
+        
+        if st.button("Evaluate Safety"):
+            route = interpolate_route((start_lat, start_lon), (end_lat, end_lon), steps=15)
+            seg_scores = per_segment_scores(route)
+            avg_score = compute_safety_score(route)
+            
+            st.metric("Safety Score", f"{avg_score:.2f} / 1.0")
+            
+            # Draw Folium Map
+            center = [(start_lat + end_lat) / 2, (start_lon + end_lon) / 2]
+            m = folium.Map(location=center, zoom_start=15)
+            
+            # Draw Danger Zones
+            
 # ========== Next ==========
 else:
     st.subheader("Future Scope")
